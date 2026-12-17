@@ -54,5 +54,5 @@ The package compiles with C++11 or later.
 
 # Citing of this package and ANN potential
 [1] H. Mori and T. Ozaki, Phys. Rev. Mater., **4**, 040601 (2020).  
-[2] H. Mori, _et. al._, Phys. Rev. Matter., **7**, 063605 (2023).
+[2] H. Mori, _et. al._, Phys. Rev. Matter., **7**, 063605 (2023).  
 [3] AccelNet: Y. Nagai, “AccelNet: Exact backward-compatible acceleration of polynomial angular descriptors through Cartesian moment factorization,” arXiv:2608.03280 [cond-mat.mtrl-sci] (2026), doi:10.48550/arXiv.2608.03280.
