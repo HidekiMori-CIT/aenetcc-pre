@@ -5,13 +5,20 @@
                            [TeamSize N]
 
    Requires the KOKKOS package and the USER-ML-AENET-CC package.
+
+   Supported LAMMPS versions: 22Jul2025 (stable) and 30Sep2026 (stable)
+   and versions in between (KOKKOS API with or without KOKKOS_PREC).
 ------------------------------------------------------------------------- */
 
 #ifdef PAIR_CLASS
 // clang-format off
 PairStyle(aenet/cc/kk,PairAENETCCKokkos<LMPDeviceType>);
 PairStyle(aenet/cc/kk/device,PairAENETCCKokkos<LMPDeviceType>);
+#ifdef LMP_KOKKOS_GPU
 PairStyle(aenet/cc/kk/host,PairAENETCCKokkos<LMPHostType>);
+#else
+PairStyle(aenet/cc/kk/host,PairAENETCCKokkos<LMPDeviceType>);
+#endif
 // clang-format on
 #else
 
@@ -22,6 +29,18 @@ PairStyle(aenet/cc/kk/host,PairAENETCCKokkos<LMPHostType>);
 #include "kokkos_type.h"
 #include "pair_kokkos.h"
 
+// ---- LAMMPS KOKKOS API compatibility ----
+// LAMMPS versions with the KOKKOS_PREC option (10Sep2025 and later, e.g.
+// 30Sep2026) define one of the LMP_KOKKOS_*_* precision macros in
+// kokkos_type.h and use KK_FLOAT / KK_ACC_FLOAT and TransformView types.
+// Older versions (e.g. 22Jul2025) use X_FLOAT / F_FLOAT / E_FLOAT.
+#if defined(LMP_KOKKOS_DOUBLE_DOUBLE) || defined(LMP_KOKKOS_SINGLE_DOUBLE) || \
+    defined(LMP_KOKKOS_SINGLE_SINGLE)
+#define AENETKK_NEW_KOKKOS_API 1
+#if !defined(LMP_KOKKOS_DOUBLE_DOUBLE)
+#error "pair_style aenet/cc/kk requires double precision KOKKOS (cmake -D KOKKOS_PREC=double)"
+#endif
+#endif
 // compile-time upper bounds (checked at run time in init_style)
 #ifndef AENETKK_MAXCHEB
 #define AENETKK_MAXCHEB 32     // max. number of radial or angular Chebyshev terms
@@ -128,13 +147,35 @@ class PairAENETCCKokkos : public Pair_AENET_CC {
   typename AT::t_int_1d_randomread d_ilist;
   typename AT::t_int_1d_randomread d_numneigh;
 
-  DAT::tdual_efloat_1d k_eatom;
-  DAT::tdual_virial_array k_vatom;
-  typename AT::t_efloat_1d d_eatom;
-  typename AT::t_virial_array d_vatom;
+#ifdef AENETKK_NEW_KOKKOS_API
+  typedef KK_ACC_FLOAT acc_float;
+  typedef DAT::ttransform_kkacc_1d   tdual_eatom_kk;
+  typedef DAT::ttransform_kkacc_1d_6 tdual_vatom_kk;
+  typedef typename AT::t_kkacc_1d    t_eatom_kk;
+  typedef typename AT::t_kkacc_1d_6  t_vatom_kk;
+  typedef typename AT::t_kkfloat_1d_3_lr_randomread t_x_kk;
+  typedef typename AT::t_kkacc_1d_3  t_f_kk;
+  typedef typename DAT::t_kkacc_1d_3::array_layout f_layout_kk;
+  typedef typename DAT::t_kkacc_1d_6::array_layout v_layout_kk;
+#else
+  typedef F_FLOAT acc_float;
+  typedef DAT::tdual_efloat_1d       tdual_eatom_kk;
+  typedef DAT::tdual_virial_array    tdual_vatom_kk;
+  typedef typename AT::t_efloat_1d   t_eatom_kk;
+  typedef typename AT::t_virial_array t_vatom_kk;
+  typedef typename AT::t_x_array_randomread t_x_kk;
+  typedef typename AT::t_f_array     t_f_kk;
+  typedef typename DAT::t_f_array::array_layout f_layout_kk;
+  typedef typename DAT::t_virial_array::array_layout v_layout_kk;
+#endif
 
-  typename AT::t_x_array_randomread x;
-  typename AT::t_f_array f;
+  tdual_eatom_kk k_eatom;
+  tdual_vatom_kk k_vatom;
+  t_eatom_kk d_eatom;
+  t_vatom_kk d_vatom;
+
+  t_x_kk x;
+  t_f_kk f;
   typename AT::t_int_1d_randomread type;
 
   typename AT::t_int_1d d_map;
@@ -172,10 +213,10 @@ class PairAENETCCKokkos : public Pair_AENET_CC {
   template<typename DataType, typename Layout>
   using NonDupScatterView = KKScatterView<DataType, Layout, KKDeviceType, KKScatterSum, KKScatterNonDuplicated>;
 
-  DupScatterView<F_FLOAT*[3], typename DAT::t_f_array::array_layout> dup_f;
-  DupScatterView<F_FLOAT*[6], typename DAT::t_virial_array::array_layout> dup_vatom;
-  NonDupScatterView<F_FLOAT*[3], typename DAT::t_f_array::array_layout> ndup_f;
-  NonDupScatterView<F_FLOAT*[6], typename DAT::t_virial_array::array_layout> ndup_vatom;
+  DupScatterView<acc_float*[3], f_layout_kk> dup_f;
+  DupScatterView<acc_float*[6], v_layout_kk> dup_vatom;
+  NonDupScatterView<acc_float*[3], f_layout_kk> ndup_f;
+  NonDupScatterView<acc_float*[6], v_layout_kk> ndup_vatom;
 
   int need_dup;
 
@@ -191,8 +232,8 @@ class PairAENETCCKokkos : public Pair_AENET_CC {
   template<int NEIGHFLAG>
   KOKKOS_INLINE_FUNCTION
   void v_tally_xyz(EV_FLOAT &ev, const int &i, const int &j,
-      const F_FLOAT &fx, const F_FLOAT &fy, const F_FLOAT &fz,
-      const F_FLOAT &delx, const F_FLOAT &dely, const F_FLOAT &delz) const;
+      const double &fx, const double &fy, const double &fz,
+      const double &delx, const double &dely, const double &delz) const;
 };
 
 }

@@ -192,8 +192,12 @@ template<class DeviceType>
 PairAENETCCKokkos<DeviceType>::~PairAENETCCKokkos()
 {
   if (copymode) return;
-  memoryKK->destroy_kokkos(k_eatom,eatom);
-  memoryKK->destroy_kokkos(k_vatom,vatom);
+  // with the CPU fallback (aenet/cc/kk/host in a GPU build) eatom/vatom are
+  // plain arrays of Pair::ev_setup(), freed in ~Pair()
+  if (!host_flag) {
+    memoryKK->destroy_kokkos(k_eatom,eatom);
+    memoryKK->destroy_kokkos(k_vatom,vatom);
+  }
 }
 
 /* ----------------------------------------------------------------------
@@ -722,14 +726,14 @@ void PairAENETCCKokkos<DeviceType>::compute(int eflag_in, int vflag_in)
 
   if (eflag_atom) {
     k_eatom.template modify<DeviceType>();
-    k_eatom.template sync<LMPHostType>();
+    k_eatom.sync_host();
   }
 
   if (vflag_atom) {
     if (need_dup)
       Kokkos::Experimental::contribute(d_vatom, dup_vatom);
     k_vatom.template modify<DeviceType>();
-    k_vatom.template sync<LMPHostType>();
+    k_vatom.sync_host();
   }
 
   atomKK->modified(execution_space,F_MASK);
@@ -764,19 +768,19 @@ void PairAENETCCKokkos<DeviceType>::operator() (TagAENETNeigh, const team_neigh 
   }
 
   const AENETKK_Elem P = d_elem(e);
-  const X_FLOAT xtmp = x(i,0);
-  const X_FLOAT ytmp = x(i,1);
-  const X_FLOAT ztmp = x(i,2);
+  const double xtmp = x(i,0);
+  const double ytmp = x(i,1);
+  const double ztmp = x(i,2);
   const int jnum = d_numneigh[i];
 
   int nang = 0, nrad = 0;
   Kokkos::parallel_reduce(Kokkos::TeamThreadRange(team,jnum), [&] (const int jj, int &ca) {
     int j = d_neighbors(i,jj);
     j &= NEIGHMASK;
-    const F_FLOAT dx = x(j,0) - xtmp;
-    const F_FLOAT dy = x(j,1) - ytmp;
-    const F_FLOAT dz = x(j,2) - ztmp;
-    const F_FLOAT rsq = dx*dx + dy*dy + dz*dz;
+    const double dx = x(j,0) - xtmp;
+    const double dy = x(j,1) - ytmp;
+    const double dz = x(j,2) - ztmp;
+    const double rsq = dx*dx + dy*dy + dz*dz;
     int flag = 0;
     if (rsq <= P.Rc_max_sq) flag = (sqrt(rsq) <= P.Rc_a) ? 1 : 2;
     inside[jj] = flag;
@@ -795,11 +799,11 @@ void PairAENETCCKokkos<DeviceType>::operator() (TagAENETNeigh, const team_neigh 
         const int idx = base + offset;
         int j = d_neighbors(i,jj);
         j &= NEIGHMASK;
-        const F_FLOAT dx = x(j,0) - xtmp;
-        const F_FLOAT dy = x(j,1) - ytmp;
-        const F_FLOAT dz = x(j,2) - ztmp;
-        const F_FLOAT r = sqrt(dx*dx + dy*dy + dz*dz);
-        const F_FLOAT rinv = 1.0/r;
+        const double dx = x(j,0) - xtmp;
+        const double dy = x(j,1) - ytmp;
+        const double dz = x(j,2) - ztmp;
+        const double r = sqrt(dx*dx + dy*dy + dz*dz);
+        const double rinv = 1.0/r;
         d_nbr(ii,idx) = j;
         d_del(ii,idx,0) = dx; d_del(ii,idx,1) = dy; d_del(ii,idx,2) = dz;
         d_u(ii,idx,0) = dx*rinv; d_u(ii,idx,1) = dy*rinv; d_u(ii,idx,2) = dz*rinv;
@@ -1321,12 +1325,12 @@ void PairAENETCCKokkos<DeviceType>::operator() (TagAENETTally<NEIGHFLAG,EVFLAG>,
   const int i = d_ilist[ii + chunk_offset];
   const int ncount = d_ncount(ii);
 
-  F_FLOAT fi[3] = {0.0, 0.0, 0.0};
+  double fi[3] = {0.0, 0.0, 0.0};
   for (int jj = 0; jj < ncount; jj++) {
     const int j = d_nbr(ii,jj);
-    const F_FLOAT fx = d_fij(ii,jj,0);
-    const F_FLOAT fy = d_fij(ii,jj,1);
-    const F_FLOAT fz = d_fij(ii,jj,2);
+    const double fx = d_fij(ii,jj,0);
+    const double fy = d_fij(ii,jj,1);
+    const double fz = d_fij(ii,jj,2);
     fi[0] -= fx; fi[1] -= fy; fi[2] -= fz;
     a_f(j,0) += fx;
     a_f(j,1) += fy;
@@ -1363,18 +1367,18 @@ template<class DeviceType>
 template<int NEIGHFLAG>
 KOKKOS_INLINE_FUNCTION
 void PairAENETCCKokkos<DeviceType>::v_tally_xyz(EV_FLOAT &ev, const int &i, const int &j,
-      const F_FLOAT &fx, const F_FLOAT &fy, const F_FLOAT &fz,
-      const F_FLOAT &delx, const F_FLOAT &dely, const F_FLOAT &delz) const
+      const double &fx, const double &fy, const double &fz,
+      const double &delx, const double &dely, const double &delz) const
 {
   auto v_vatom = ScatterViewHelper<NeedDup_v<NEIGHFLAG,DeviceType>,decltype(dup_vatom),decltype(ndup_vatom)>::get(dup_vatom,ndup_vatom);
   auto a_vatom = v_vatom.template access<AtomicDup_v<NEIGHFLAG,DeviceType>>();
 
-  const E_FLOAT v0 = delx*fx;
-  const E_FLOAT v1 = dely*fy;
-  const E_FLOAT v2 = delz*fz;
-  const E_FLOAT v3 = delx*fy;
-  const E_FLOAT v4 = delx*fz;
-  const E_FLOAT v5 = dely*fz;
+  const double v0 = delx*fx;
+  const double v1 = dely*fy;
+  const double v2 = delz*fz;
+  const double v3 = delx*fy;
+  const double v4 = delx*fz;
+  const double v5 = dely*fz;
 
   if (vflag_global) {
     ev.v[0] += v0; ev.v[1] += v1; ev.v[2] += v2;

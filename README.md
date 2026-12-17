@@ -1,4 +1,6 @@
 # Update
+2026/12/18: USER-ML-AENET-CC-KOKKOS builds with LAMMPS stable 22Jul2025 and 30Sep2026 (CMake procedure in USER-ML-AENET-CC-KOKKOS/README.md).
+
 2026/12/17: Add `FileSet` option: several parameter files per element (energies and forces summed; descriptors shared between files with the same descriptor setup). AENETCC provides per-file and summed energies/forces (`compute_each`, `compute`).
 
 2026/12/17: Add USER-ML-AENET-CC-KOKKOS (pair_style aenet/cc/kk, GPU version by KOKKOS). See USER-ML-AENET-CC-KOKKOS/README.md.
