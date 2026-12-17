@@ -1,30 +1,22 @@
-
-#include <cmath>
-#include <cstdio>
-#include <cstdlib>
-#include <cstring>
-#include <string>
-#include <fstream>
-#include <iostream>
 #include "pair_aenet_cc.h"
 #include "atom.h"
 #include "force.h"
 #include "comm.h"
-#include "memory.h"
 #include "neighbor.h"
 #include "neigh_list.h"
 #include "neigh_request.h"
 #include "memory.h"
 #include "error.h"
-#include "potential_file_reader.h"
+
+#include <cstring>
+#include <cstdlib>
+#include <fstream>
 
 using namespace LAMMPS_NS;
 
-#define MAXLINE 1024
-
 /* ---------------------------------------------------------------------- */
 
-PairAENET_CC::PairAENET_CC(LAMMPS *lmp) : Pair(lmp)
+Pair_AENET_CC::Pair_AENET_CC(LAMMPS *lmp) : Pair(lmp)
 {
 
   single_enable = 0;
@@ -32,8 +24,6 @@ PairAENET_CC::PairAENET_CC(LAMMPS *lmp) : Pair(lmp)
   one_coeff = 1;
   manybody_flag = 1;
   centroidstressflag = CENTROID_NOTAVAIL;
-
-  aenet_pot = nullptr;
 
   Eshifted_on = false;
   Alchemic_on = false;
@@ -46,13 +36,13 @@ PairAENET_CC::PairAENET_CC(LAMMPS *lmp) : Pair(lmp)
    check if allocated, since class can be destructed when incomplete
 ------------------------------------------------------------------------- */
 
-PairAENET_CC::~PairAENET_CC()
+Pair_AENET_CC::~Pair_AENET_CC()
 {
   if(copymode) return;
-  int i, stat;
-  char Error_message[256];
 
-  delete [] aenet_pot;
+  delete[] pot;
+  delete[] skip;
+  delete EW_Function;
 
   if (allocated) {
     memory->destroy(setflag);
@@ -62,114 +52,134 @@ PairAENET_CC::~PairAENET_CC()
 
 /* ---------------------------------------------------------------------- */
 
-void PairAENET_CC::compute(int eflag, int vflag)
+void Pair_AENET_CC::compute(int eflag, int vflag)
 {
 
   ev_init(eflag,vflag);
-  //if (eflag || vflag) ev_setup(eflag,vflag);
-  //else evflag = vflag_fdotr = vflag_atom = 0;
 
   double **x = atom->x;
   double **f = atom->f;
   int  *type = atom->type;
-  
+
   int nlocal      = atom->nlocal;
   int newton_pair = force->newton_pair;
-  
+
   int   inum = list->inum;
   int *ilist = list->ilist;
-  
+
   int    *numneigh = list->numneigh;
   int **firstneigh = list->firstneigh;
-  
-  
+
   for (int ii = 0; ii < inum; ii++) {
-    
+
     int i      = ilist[ii];
     int itype  = map[type[i]];
-    
-    if(aenet_pot[itype].skip())continue;
+
+    if(itype < 0 || skip[itype])continue;
+
+    const double Rc_max = pot[itype].get_Rc_max();
+    const double Rc_max_sq = Rc_max*Rc_max;
 
     int   jnum = numneigh[i];
-    int *jlist = firstneigh[i]; 
-    
-    int    *indx_j = new int[jnum]{};
-    int    *type_j = new int[jnum]{};
-    double    *x_j = new double[jnum*3]{};
-    double  *rsq_j = new double[jnum]{};
-    
+    int *jlist = firstneigh[i];
+
+    if ((int)indx_j.size() < jnum || indx_j.empty()) {
+      const size_t n = (jnum > 0) ? jnum : 1;
+      indx_j.resize(n);
+      type_j.resize(n);
+      rsq_j.resize(n);
+      x_j.resize(3*n);
+      f_j.resize(3*n);
+    }
+
+    const double xi = x[i][0];
+    const double yi = x[i][1];
+    const double zi = x[i][2];
+
     int num_j=0;
-    
+
     for (int jj = 0; jj < jnum; jj++) {
-      
+
       int j = jlist[jj];
       j &= NEIGHMASK;
-      
-      double xx[3];
-      double rr = 0.0;
 
-      for (int k = 0; k < 3; k++)xx[k] = x[j][k] - x[i][k];
-      for (int k = 0; k < 3; k++)rr   += xx[k]*xx[k];
+      const double dx = x[j][0] - xi;
+      const double dy = x[j][1] - yi;
+      const double dz = x[j][2] - zi;
+      const double rr = dx*dx + dy*dy + dz*dz;
 
       if(rr > Rc_max_sq)continue;
-      
+
       indx_j[num_j] = j;
       type_j[num_j] = map[type[j]];
-      
-      double *xj = &x_j[num_j*3];
-      for (int k = 0; k < 3; k++)xj[k] = xx[k];
+
+      double *xj = &x_j[3*num_j];
+      xj[0] = dx;
+      xj[1] = dy;
+      xj[2] = dz;
 
       rsq_j[num_j]  = rr;
-      
-      num_j = num_j + 1;
-      
+
+      num_j++;
+
     }
-    
-    double E_i = 0.0;   
-    double *f_j = new double[num_j*3]{};
-    
-    aenet_pot[itype].compute(num_j, x_j, rsq_j, type_j, E_i, f_j);
-    double Einf = aenet_pot[itype].get_Einf();    
-    if(Econnect_on)EW_Function.select_auto_min(num_j, x_j, rsq_j, f_j, E_i, Einf);
-    if(Eshifted_on)E_i -= Einf; 
-    
+
+    double *fjall = &f_j[0];
+    double *xjall = &x_j[0];
+    for (int k = 0; k < 3*num_j; k++) fjall[k] = 0.0;
+
+    double E0 = 0.0;
+    pot[itype].compute(num_j, xjall, &rsq_j[0], &type_j[0], E0, fjall);
+
+    if(Econnect_on)
+      EW_Function->select_auto_min(num_j, xjall, &rsq_j[0], fjall, E0, pot[itype].get_Einf());
+
     if (eflag) {
+      double E_i;
+      if(Eshifted_on){
+        E_i = E0 - pot[itype].get_Einf() + Eshifted;
+      }else{
+        E_i = E0 + pot[itype].get_Eoffset();
+      }
       if (eflag_global) eng_vdwl += E_i;
       if (eflag_atom  ) eatom[i] += E_i;
     }
-    
+
+    double fix = 0.0, fiy = 0.0, fiz = 0.0;
+
     for (int jj = 0; jj < num_j; jj++){
-      
+
       int j  = indx_j[jj];
-      
-      double *xj = &x_j[jj*3];
-      double *fj = &f_j[jj*3];
-      
-      for (int kk = 0; kk < 3; kk++)f[i][kk] -= fj[kk];
-      for (int kk = 0; kk < 3; kk++)f[j][kk] += fj[kk];
-      
+
+      const double *xj = &xjall[jj*3];
+      const double *fj = &fjall[jj*3];
+
+      fix += fj[0];
+      fiy += fj[1];
+      fiz += fj[2];
+      f[j][0] += fj[0];
+      f[j][1] += fj[1];
+      f[j][2] += fj[2];
+
       if(evflag) ev_tally_xyz(i,j,nlocal,newton_pair,0.0,0.0,
                               fj[0],fj[1],fj[2],
                               xj[0],xj[1],xj[2]);
-      
+
     }
-    
-    delete [] indx_j;
-    delete [] type_j;
-    delete [] x_j;
-    delete [] f_j;
-    delete [] rsq_j;
-    
+
+    f[i][0] -= fix;
+    f[i][1] -= fiy;
+    f[i][2] -= fiz;
+
   }
-  
+
   if (vflag_fdotr) virial_fdotr_compute();
-  
-  
+
 }
 
 /* ---------------------------------------------------------------------- */
 
-void PairAENET_CC::allocate()
+void Pair_AENET_CC::allocate()
 {
   allocated = 1;
   int n = atom->ntypes;
@@ -182,29 +192,83 @@ void PairAENET_CC::allocate()
 
 /* ----------------------------------------------------------------------
    global settings
+
+   pair_style aenet/cc [Eshifted [value]] [Alchemic] [Econnect R0 R1]
+                       [Invalpha value] [Format fmt] [FileSet]
+
+   fmt = auto (default) | binary | ascii | pytorch | aenet
+     auto    : "binary"/"ascii" in the file name, else detected from contents
+     ascii   : text file; aenet-PyTorch or aenet standard layout detected
+     pytorch : text file written by aenet-PyTorch tools/nnASCII2bin.f90
+     aenet   : text file in the aenet standard ASCII layout
+
+   FileSet: the file_mask argument of pair_coeff is a text file listing
+     file masks (one per line, '#' starts a comment).  For every element
+     all listed parameter files are loaded and the energies and forces of
+     all models are summed (descriptors shared between models with the
+     same descriptor setup).
+
+   Eshifted without a value is equivalent to "Eshifted 0.0"
+   (backward compatible with the previous syntax).
 ------------------------------------------------------------------------- */
 
-void PairAENET_CC::settings(int narg, char **arg)
+void Pair_AENET_CC::settings(int narg, char **arg)
 {
-  if (narg == 0){}
-  else if (narg < 6 ) {    
-    int iarg = 0;
-    while (iarg < narg) {
-      if (strcmp(arg[iarg],"Eshifted") == 0){
-        Eshifted_on  = true;
+  double R0 = 0.5;
+  double R1 = 1.5;
+  double ia = 10.0;
+
+  Eshifted_on = false;
+  Eshifted    = 0.0;
+  Alchemic_on = false;
+  Econnect_on = false;
+  file_format = AENETCC::FMT_AUTO;
+  fileset_on = false;
+
+  int iarg = 0;
+  while (iarg < narg) {
+    if (strcmp(arg[iarg],"Eshifted") == 0){
+      Eshifted_on  = true;
+      Eshifted     = 0.0;
+      if ((iarg+1 < narg) && utils::is_double(arg[iarg+1])) {
+        Eshifted = utils::numeric(FLERR, arg[iarg+1], false, lmp);
+        iarg += 2;
+      } else {
         iarg += 1;
-      } else if (strcmp(arg[iarg],"Alchemic") == 0){
-        Alchemic_on  = true;
-        iarg += 1;
-      } else if (strcmp(arg[iarg],"Econnect") == 0) {
-        Econnect_on = true;
-        double R0 = utils::numeric(FLERR, arg[iarg+1], false, lmp);
-        double R1 = utils::numeric(FLERR, arg[iarg+2], false, lmp);
-        EW_Function.setting(R0, R1);
-        iarg += 3;
-      } else error->all(FLERR,"Incorrect args for pair coefficients");
-    }
-  } else error->all(FLERR,"Illegal pair_style command");
+      }
+    } else if (strcmp(arg[iarg],"Alchemic") == 0){
+      Alchemic_on  = true;
+      iarg += 1;
+    } else if (strcmp(arg[iarg],"Econnect") == 0) {
+      if (iarg+2 >= narg) error->all(FLERR,"Illegal pair_style aenet/cc command: Econnect needs R0 R1");
+      Econnect_on = true;
+      R0 = utils::numeric(FLERR, arg[iarg+1], false, lmp);
+      R1 = utils::numeric(FLERR, arg[iarg+2], false, lmp);
+      iarg += 3;
+    } else if (strcmp(arg[iarg],"Invalpha") == 0) {
+      if (iarg+1 >= narg) error->all(FLERR,"Illegal pair_style aenet/cc command: Invalpha needs a value");
+      ia = utils::numeric(FLERR, arg[iarg+1], false, lmp);
+      iarg += 2;
+    } else if (strcmp(arg[iarg],"Format") == 0) {
+      if (iarg+1 >= narg) error->all(FLERR,"Illegal pair_style aenet/cc command: Format needs a value");
+      std::string v = arg[iarg+1];
+      if (v == "auto")                              file_format = AENETCC::FMT_AUTO;
+      else if (v == "binary")                       file_format = AENETCC::FMT_BINARY;
+      else if (v == "ascii")                        file_format = AENETCC::FMT_ASCII;
+      else if (v == "pytorch" || v == "ascii/pytorch") file_format = AENETCC::FMT_ASCII_PYTORCH;
+      else if (v == "aenet"   || v == "ascii/aenet")   file_format = AENETCC::FMT_ASCII_AENET;
+      else error->all(FLERR,"Illegal pair_style aenet/cc Format: {} (auto, binary, ascii, pytorch or aenet)", v);
+      iarg += 2;
+    } else if (strcmp(arg[iarg],"FileSet") == 0) {
+      fileset_on = true;
+      iarg += 1;
+    } else error->all(FLERR,"Illegal pair_style aenet/cc command");
+  }
+
+  delete EW_Function;
+  EW_Function = nullptr;
+  if(Econnect_on) EW_Function = new Weight_Functions(R0,R1,ia);
+
 }
 
 
@@ -212,7 +276,7 @@ void PairAENET_CC::settings(int narg, char **arg)
    set coeffs for one or more type pairs
 ------------------------------------------------------------------------- */
 
-void PairAENET_CC::coeff(int narg, char **arg)
+void Pair_AENET_CC::coeff(int narg, char **arg)
 {
 
   if (narg < 5) error->all(FLERR,"Incorrect args for pair coefficients");
@@ -223,35 +287,32 @@ void PairAENET_CC::coeff(int narg, char **arg)
   if (strcmp(arg[0],"*") != 0 || strcmp(arg[1],"*") != 0)
     error->all(FLERR,"Incorrect args for pair coefficients");
 
-  int aenet_version = atoi(std::string(arg[2]).substr(1,2).c_str());
+  int version = atoi(std::string(arg[2]).substr(1,2).c_str());
 
   if (nelements) {
     for (int i = 0; i < nelements; i++) delete [] elements[i];
     delete [] elements;
+    elements = nullptr;
+    nelements = 0;
   }
 
-  nelements = narg - 4 - atom->ntypes;
-  if (nelements < 0) error->all(FLERR,"Incorrect args for pair coefficients");
+  int nelem_arg = narg - 4 - atom->ntypes;
+  if (nelem_arg < 0) error->all(FLERR,"Incorrect args for pair coefficients");
 
-  std::string file_mask = std::string(arg[3+nelements]);
+  std::string file_mask = std::string(arg[3+nelem_arg]);
 
-  if (nelements == 0) {
+  if (nelem_arg == 0) {
 
     map_element2type(narg-4,arg+4);
 
   } else {
 
+    nelements = nelem_arg;
     const int ntypes  = atom->ntypes;
-    elements = new char*[ntypes];
-    for (int i = 0; i < ntypes; i++) elements[i] = nullptr;
-  
-    for (int i = 0; i < nelements; i++) {
-      std::string entry = arg[i+3];
-      elements[i] = utils::strdup(entry);
-    }
+    elements = new char*[nelements];
+    for (int i = 0; i < nelements; i++) elements[i] = utils::strdup(arg[i+3]);
 
-    // read args that map atom types to ANN elements
-    // map[i] = which element the Ith atom type is, -1 if not mapped  
+    // map[i] = which element the Ith atom type is, -1 if not mapped
     for (int i = 4 + nelements; i < narg; i++) {
       int m = i - (4+nelements) + 1;
       int j;
@@ -279,43 +340,106 @@ void PairAENET_CC::coeff(int narg, char **arg)
 
   }
 
-  aenet_pot = new AENET_POT [nelements];
-  
+  delete[] pot;
+  delete[] skip;
+  pot = new AENETCC[nelements];
+  skip = new bool[nelements];
+
   std::vector<std::string> element_set;
   for (int i = 0; i < nelements; i++)element_set.push_back(std::string(elements[i]));
-  
-  int pot_num=0;
-  std::string wc = "**";
-  int len = wc.length();
+
+  std::vector<std::string> masks;
+  if (fileset_on) {
+    masks = read_fileset(file_mask);
+    if (masks.empty()) error->all(FLERR,"aenet/cc: FileSet file {} lists no file masks", file_mask);
+  } else {
+    masks.push_back(file_mask);
+  }
+
+  int pot_num = 0;
   for (int i = 0; i < nelements; i++){
-    std::string ith_file_name = file_mask;
-    if (ith_file_name.find(wc) != std::string::npos) {
-      ith_file_name.replace(ith_file_name.find(wc),len,element_set[i]);
-    } else ith_file_name = element_set[i]+"."+ith_file_name;
-    pot_num += load_pot_file(aenet_version, i, ith_file_name, element_set);
+    int stat = pot[i].load_files(version, masks, element_set[i], element_set, comm->me, world, file_format);
+    if (stat < 0) error->all(FLERR, "aenet/cc: {}", pot[i].get_message());
+    skip[i] = (stat == 0);
+    if(skip[i]){
+      if(!Alchemic_on)error->all(FLERR,"aenet/cc: parameter file {} does not exist", pot[i].get_file_name());
+      if (comm->me == 0) utils::logmesg(lmp, "aenet/cc: {}: {} not found, skipped (Alchemic)\n",
+                                        element_set[i], pot[i].get_file_name());
+    } else {
+      pot_num += 1;
+      if (comm->me == 0) {
+        for (int m = 0; m < pot[i].get_nmodels(); m++)
+          utils::logmesg(lmp, "aenet/cc: {}: read {} [{}] (descriptor group {})\n",
+                         element_set[i], pot[i].get_file_name(m), pot[i].get_format_name(m),
+                         pot[i].get_model_group(m));
+        if (pot[i].get_nmodels() > 1)
+          utils::logmesg(lmp, "aenet/cc: {}: {} models, {} descriptor group(s); energies and forces are summed\n",
+                         element_set[i], pot[i].get_nmodels(), pot[i].get_ngroups());
+      }
+    }
   }
   if (pot_num == 0) error->all(FLERR,"aenet/cc: parameter file does not exist");
 
 }
 
 /* ----------------------------------------------------------------------
+   read the FileSet list on rank 0 and broadcast it
+------------------------------------------------------------------------- */
+
+std::vector<std::string> Pair_AENET_CC::read_fileset(const std::string &name)
+{
+  std::vector<std::string> masks;
+  std::string all;
+  int ok = 1;
+
+  if (comm->me == 0) {
+    std::ifstream fin(name.c_str());
+    if (!fin) {
+      ok = 0;
+    } else {
+      std::string line;
+      while (std::getline(fin, line)) {
+        std::size_t c = line.find('#');
+        if (c != std::string::npos) line.erase(c);
+        std::vector<std::string> w = utils::split_words(line);
+        if (w.empty()) continue;
+        all += w[0] + "\n";
+      }
+    }
+  }
+
+  MPI_Bcast(&ok, 1, MPI_INT, 0, world);
+  if (!ok) error->all(FLERR,"aenet/cc: cannot open FileSet file {}", name);
+
+  int n = (int)all.size();
+  MPI_Bcast(&n, 1, MPI_INT, 0, world);
+  std::vector<char> buf(n+1, 0);
+  if (comm->me == 0 && n > 0) std::memcpy(&buf[0], all.data(), n);
+  if (n > 0) MPI_Bcast(&buf[0], n, MPI_CHAR, 0, world);
+  std::string s(&buf[0], n);
+
+  std::size_t p = 0;
+  while (p < s.size()) {
+    std::size_t q = s.find('\n', p);
+    if (q == std::string::npos) q = s.size();
+    if (q > p) masks.push_back(s.substr(p, q-p));
+    p = q + 1;
+  }
+  return masks;
+}
+
+/* ----------------------------------------------------------------------
    init specific to this pair style
 ------------------------------------------------------------------------- */
 
-void PairAENET_CC::init_style()
+void Pair_AENET_CC::init_style()
 {
   if (atom->tag_enable == 0)
-    error->all(FLERR,"Pair style AENET requires atom IDs");
+    error->all(FLERR,"Pair style AENET/CC requires atom IDs");
   if (force->newton_pair == 0)
-    error->all(FLERR,"Pair style AENET requires newton pair on");
+    error->all(FLERR,"Pair style AENET/CC requires newton pair on");
 
-  // need a full neighbor list
   // request a full neighbor list
-
-  //int irequest = neighbor->request(this,instance_me);
-  //neighbor->requests[irequest]->half = 0;
-  //neighbor->requests[irequest]->full = 1;
-
   neighbor->add_request(this, NeighConst::REQ_FULL);
 
 }
@@ -325,244 +449,15 @@ void PairAENET_CC::init_style()
    init for one type pair i,j and corresponding j,i
 ------------------------------------------------------------------------- */
 
-double PairAENET_CC::init_one(int /*i*/, int /*j*/)
+double Pair_AENET_CC::init_one(int /*i*/, int /*j*/)
 {
-  double Rc_max;
-
-  Rc_max = 0.0;
+  double Rc_max = 0.0;
   for (int i = 0; i < nelements; i++){
-    if (Rc_max < aenet_pot[i].get_Rc_max()){
-      Rc_max = aenet_pot[i].get_Rc_max();
-    }
+    if (skip[i]) continue;
+    if (Rc_max < pot[i].get_Rc_max()) Rc_max = pot[i].get_Rc_max();
   }
-
-  Rc_max_sq = Rc_max*Rc_max;
 
   return Rc_max;
 }
 
 /* ---------------------------------------------------------------------- */
-
-int PairAENET_CC::load_pot_file(int aenet_version, int itype, std::string file_name, std::vector<std::string> elements){
-
-    std::vector<int>    nlayers     ;
-    std::vector<int>    nnodes_max  ;
-    std::vector<int>    Wsize       ;
-    std::vector<int>    nvalues     ;
-    std::vector<int>    nnodes      ;
-    std::vector<int>    f_a         ;
-    std::vector<int>    iw          ;
-    std::vector<int>    iv          ;
-    std::vector<double> W           ;
-
-    std::vector<char>   description ;
-    std::vector<char>   atomtype    ;
-    std::vector<int>    nenv        ;
-    std::vector<char>   envtypes    ;
-    std::vector<double> Rc_min      ;
-    std::vector<double> Rc_max      ;
-    std::vector<char>   sftype      ;
-    std::vector<int>    nsf         ;
-    std::vector<int>    nsfparam    ;
-    std::vector<int>    sf          ;
-    std::vector<double> sfparam     ;
-
-    std::vector<int>    sfenv       ;
-    std::vector<int>    neval       ;
-    std::vector<double> sfval_min   ;
-    std::vector<double> sfval_max   ;
-    std::vector<double> sfval_avg   ;
-    std::vector<double> sfval_cov   ;
-
-    std::vector<char>   file        ;
-    std::vector<int>    normalized  ;
-    std::vector<double> E_scale     ;
-    std::vector<double> E_shift     ;
-    std::vector<int>    nTypes      ;
-    std::vector<char>   typeName    ;
-    std::vector<double> E_atom      ;
-    std::vector<int>    nAtomsTot   ;
-    std::vector<int>    nStrucs     ;
-    std::vector<double> E_info      ;
-    
-    int skip_flag = 0;
-
-    if (comm->me == 0) {
-
-      std::ifstream fin(file_name, std::ios::in | std::ios::binary );
-
-      if (!fin) {
-
-        if (Alchemic_on) {
-          skip_flag = 1;
-          if(fin.is_open())fin.close();
-        } else error->one(FLERR,"aenet/cc: parameter file does not exist");
-
-      } else { 
-
-        nlayers     = read_Fbinary<int>(fin);
-        nnodes_max  = read_Fbinary<int>(fin);
-        Wsize       = read_Fbinary<int>(fin);
-        nvalues     = read_Fbinary<int>(fin);
-        nnodes      = read_Fbinary<int>(fin);
-        f_a         = read_Fbinary<int>(fin);
-        iw          = read_Fbinary<int>(fin);
-        iv          = read_Fbinary<int>(fin);
-        W           = read_Fbinary<double>(fin);
-
-        description = read_Fbinary<char>(fin);
-        atomtype    = read_Fbinary<char>(fin);
-        nenv        = read_Fbinary<int>(fin);
-        envtypes    = read_Fbinary<char>(fin);
-        Rc_min      = read_Fbinary<double>(fin);
-        Rc_max      = read_Fbinary<double>(fin);
-        sftype      = read_Fbinary<char>(fin);
-        nsf         = read_Fbinary<int>(fin);
-        nsfparam    = read_Fbinary<int>(fin);
-        sf          = read_Fbinary<int>(fin);
-        sfparam     = read_Fbinary<double>(fin);
-
-        sfenv       = read_Fbinary<int>(fin);
-        neval       = read_Fbinary<int>(fin);
-        sfval_min   = read_Fbinary<double>(fin);
-        sfval_max   = read_Fbinary<double>(fin);
-        sfval_avg   = read_Fbinary<double>(fin);
-        sfval_cov   = read_Fbinary<double>(fin);
-
-        file        = read_Fbinary<char>(fin);
-        normalized  = read_Fbinary<int>(fin);
-        E_scale     = read_Fbinary<double>(fin);
-        E_shift     = read_Fbinary<double>(fin);
-        nTypes      = read_Fbinary<int>(fin);
-        typeName    = read_Fbinary<char>(fin);
-        E_atom      = read_Fbinary<double>(fin);
-        nAtomsTot   = read_Fbinary<int>(fin);
-        nStrucs     = read_Fbinary<int>(fin);
-        E_info      = read_Fbinary<double>(fin);
-
-        fin.close();
-
-      }
-
-   }
-
-    MPI_Bcast(&skip_flag, 1, MPI_INT, 0, world);
-    if(skip_flag == 1){
-      aenet_pot[itype].skip_flag_on();
-      return 0;
-    }
-
-    int v_size;
-
-    v_size = sftype.size();
-    MPI_Bcast(&v_size, 1, MPI_INT, 0, world);
-    sftype.resize(v_size);
-    MPI_Bcast(&sftype[0], sftype.size(), MPI_CHAR, 0, world);
-    std::string output_sftype(sftype.begin(),sftype.end());
-    output_sftype = output_sftype.erase(output_sftype.find_last_not_of(" ") + 1);
-    output_sftype = output_sftype.erase(0, output_sftype.find_first_not_of(" "));
-
-    v_size = nlayers.size();
-    MPI_Bcast(&v_size, 1, MPI_INT, 0, world);
-    nlayers.resize(v_size);
-    MPI_Bcast(&nlayers[0], nlayers.size(), MPI_INT, 0, world);
-
-    v_size = nnodes.size();
-    MPI_Bcast(&v_size, 1, MPI_INT, 0, world);
-    nnodes.resize(v_size);
-    MPI_Bcast(&nnodes[0], nnodes.size(), MPI_INT, 0, world);
-
-    v_size = f_a.size();
-    MPI_Bcast(&v_size, 1, MPI_INT, 0, world);
-    f_a.resize(v_size);
-    MPI_Bcast(&f_a[0], f_a.size(), MPI_INT, 0, world);
-
-    v_size = Wsize.size();
-    MPI_Bcast(&v_size, 1, MPI_INT, 0, world);
-    Wsize.resize(v_size);
-    MPI_Bcast(&Wsize[0], Wsize.size(), MPI_INT, 0, world);
-
-    v_size = W.size();
-    MPI_Bcast(&v_size, 1, MPI_INT, 0, world);
-    W.resize(v_size);
-    MPI_Bcast(&W[0], W.size(), MPI_DOUBLE, 0, world);
-
-    v_size = Rc_max.size();
-    MPI_Bcast(&v_size, 1, MPI_INT, 0, world);
-    Rc_max.resize(v_size);
-    MPI_Bcast(&Rc_max[0], Rc_max.size(), MPI_DOUBLE, 0, world);
-
-    v_size = nenv.size();
-    MPI_Bcast(&v_size, 1, MPI_INT, 0, world);
-    nenv.resize(v_size);
-    MPI_Bcast(&nenv[0], nenv.size(), MPI_INT, 0, world);
-
-    v_size = envtypes.size();
-    MPI_Bcast(&v_size, 1, MPI_INT, 0, world);
-    envtypes.resize(v_size);
-    MPI_Bcast(&envtypes[0], envtypes.size(), MPI_INT, 0, world);
-
-    v_size = nsf.size();
-    MPI_Bcast(&v_size, 1, MPI_INT, 0, world);
-    nsf.resize(v_size);
-    MPI_Bcast(&nsf[0], nsf.size(), MPI_INT, 0, world);
-
-    v_size = sfparam.size();
-    MPI_Bcast(&v_size, 1, MPI_INT, 0, world);
-    sfparam.resize(v_size);
-    MPI_Bcast(&sfparam[0], sfparam.size(), MPI_DOUBLE, 0, world);
-
-    v_size = sfval_avg.size();
-    MPI_Bcast(&v_size, 1, MPI_INT, 0, world);
-    sfval_avg.resize(v_size);
-    MPI_Bcast(&sfval_avg[0], sfval_avg.size(), MPI_DOUBLE, 0, world);
-
-    v_size = sfval_cov.size();
-    MPI_Bcast(&v_size, 1, MPI_INT, 0, world);
-    sfval_cov.resize(v_size);
-    MPI_Bcast(&sfval_cov[0], sfval_cov.size(), MPI_DOUBLE, 0, world);
-
-    v_size = E_scale.size();
-    MPI_Bcast(&v_size, 1, MPI_INT, 0, world);
-    E_scale.resize(v_size);
-    MPI_Bcast(&E_scale[0], E_scale.size(), MPI_DOUBLE, 0, world);
-
-    v_size = E_shift.size();
-    MPI_Bcast(&v_size, 1, MPI_INT, 0, world);
-    E_shift.resize(v_size);
-    MPI_Bcast(&E_shift[0], E_shift.size(), MPI_DOUBLE, 0, world);
-
-    v_size = atomtype.size();
-    MPI_Bcast(&v_size, 1, MPI_INT, 0, world);
-    atomtype.resize(v_size);
-    MPI_Bcast(&atomtype[0], atomtype.size(), MPI_CHAR, 0, world);
-
-    v_size = E_atom.size();
-    MPI_Bcast(&v_size, 1, MPI_INT, 0, world);
-    E_atom.resize(v_size);
-    MPI_Bcast(&E_atom[0], E_atom.size(), MPI_DOUBLE, 0, world);
-
-    v_size = nTypes.size();
-    MPI_Bcast(&v_size, 1, MPI_INT, 0, world);
-    nTypes.resize(v_size);
-    MPI_Bcast(&nTypes[0], nTypes.size(), MPI_INT, 0, world);
-
-    v_size = typeName.size();
-    MPI_Bcast(&v_size, 1, MPI_INT, 0, world);
-    typeName.resize(v_size);
-    MPI_Bcast(&typeName[0], typeName.size(), MPI_CHAR, 0, world);
-
-    aenet_pot[itype].set_pot(
-      aenet_version,
-      atomtype,
-      nnodes,f_a,W,
-      elements,
-      nenv[0],envtypes,sfparam,sfval_avg,sfval_cov,
-      E_scale[0],E_shift[0],E_atom,nTypes[0],typeName
-    );
-
-    return 1;
-}
-
-
-
